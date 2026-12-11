@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GlassCON Liquid Glass Lab</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, Roboto, sans-serif; }
+  html, body { margin: 0; height: 100%; background: #111; color: #e6e1e5; }
+  body { display: flex; overflow: hidden; }
+  #stage { position: relative; flex: 1; min-width: 0; }
+  canvas#gl { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #panel { width: 300px; flex: none; overflow-y: auto; padding: 14px 16px 40px; background: #1d1b20; border-left: 1px solid #333; font-size: 13px; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #cac4d0; margin: 18px 0 8px; }
+  p.note { color: #aaa; margin: 0 0 8px; line-height: 1.4; }
+  .row { display: grid; grid-template-columns: 1fr 48px; gap: 2px 8px; align-items: center; margin-bottom: 6px; }
+  .row label { grid-column: 1 / -1; display: flex; justify-content: space-between; }
+  .row output { color: #d0bcff; font-variant-numeric: tabular-nums; }
+  input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: #d0bcff; }
+  .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; }
+  .checks label, .inline label { display: flex; gap: 6px; align-items: center; }
+  select, button { background: #2b2930; color: inherit; border: 1px solid #49454f; border-radius: 8px; padding: 6px 8px; font: inherit; }
+  button { cursor: pointer; }
+  .inline { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  #hud { position: absolute; left: 12px; top: 12px; font: 12px ui-monospace, monospace; background: rgba(0,0,0,.45); padding: 4px 8px; border-radius: 6px; pointer-events: none; }
+  #err { position: absolute; inset: 0; display: none; place-items: center; padding: 24px; text-align: center; }
+  @media (max-width: 760px) { body { flex-direction: column; } #panel { width: auto; height: 45vh; border-left: 0; border-top: 1px solid #333; } }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <div id="hud"></div>
+  <div id="err">WebGL2 is not available in this browser.</div>
+</div>
+<aside id="panel">
+  <h1>Liquid Glass lab</h1>
+  <p class="note">Live preview of docs/liquid-glass/spec.md. Drag the glass shapes, press and hold to see the press glow, push two shapes together to merge them. Scroll the backdrop with the mouse wheel.</p>
+
+  <div class="inline">
+    <select id="variant"><option value="regular">Regular</option><option value="clear">Clear</option></select>
+    <select id="tier"><option value="control">Control tier</option><option value="surface">Surface tier</option></select>
+    <select id="theme"><option value="light">Light scheme</option><option value="dark">Dark scheme</option></select>
+  </div>
+  <div class="inline">
+    <button id="materialize">Replay materialize</button>
+    <label><input type="checkbox" id="autoscroll" checked> Auto scroll</label>
+    <label><input type="checkbox" id="adapt" checked> Adaptivity</label>
+  </div>
+
+  <h2>Layers (spec section 3)</h2>
+  <div class="checks" id="layers"></div>
+
+  <h2>Optics</h2>
+  <div id="optics"></div>
+  <h2>Light and shadow</h2>
+  <div id="light"></div>
+  <h2>Behaviour</h2>
+  <div id="behaviour"></div>
+  <p class="note">Springs approximate the M3E fast and default spatial specs; the real values come from MotionScheme.expressive() in the Compose build.</p>
+</aside>
+
+<script>
+"use strict";
+// ---------- token definitions (defaults match spec section 9) ----------
+const T = {
+  blurRadius:        { v: 12,   min: 0,   max: 40,  step: 0.5,  g: "optics", unit: "dp" },
+  bevelWidth:        { v: 14,   min: 4,   max: 32,  step: 0.5,  g: "optics", unit: "dp" },
+  bevelCurvature:    { v: 1.0,  min: 0.2, max: 2,   step: 0.05, g: "optics" },
+  refraction:        { v: 0.55, min: 0,   max: 1.5, step: 0.01, g: "optics" },
+  edgeFalloff:       { v: 2.2,  min: 1,   max: 4,   step: 0.05, g: "optics" },
+  centerZoom:        { v: 1.0,  min: 1,   max: 1.4, step: 0.01, g: "optics" },
+  dispersion:        { v: 0.08, min: 0,   max: 0.3, step: 0.005, g: "optics" },
+  tintAlpha:         { v: 0.12, min: 0,   max: 0.6, step: 0.01, g: "optics" },
+  vibrancy:          { v: 1.25, min: 1,   max: 1.8, step: 0.01, g: "optics" },
+  grainAmount:       { v: 0.012, min: 0,  max: 0.05, step: 0.001, g: "optics" },
+  lightAngle:        { v: -120, min: -180, max: 180, step: 1,   g: "light", unit: "deg" },
+  innerShadowStrength:{ v: 0.10, min: 0,  max: 0.4, step: 0.01, g: "light" },
+  innerShadowWidth:  { v: 6,    min: 0,   max: 16,  step: 0.5,  g: "light", unit: "dp" },
+  specularStrength:  { v: 0.35, min: 0,   max: 1,   step: 0.01, g: "light" },
+  specularShininess: { v: 48,   min: 4,   max: 256, step: 1,    g: "light" },
+  rimWidth:          { v: 1.5,  min: 0.5, max: 4,   step: 0.1,  g: "light", unit: "dp" },
+  rimStrength:       { v: 0.9,  min: 0,   max: 1.5, step: 0.01, g: "light" },
+  rimBackStrength:   { v: 0.25, min: 0,   max: 1,   step: 0.01, g: "light" },
+  shadowRadius:      { v: 16,   min: 0,   max: 48,  step: 0.5,  g: "light", unit: "dp" },
+  shadowOffsetY:     { v: 4,    min: 0,   max: 16,  step: 0.5,  g: "light", unit: "dp" },
+  shadowAlpha:       { v: 0.18, min: 0,   max: 0.5, step: 0.01, g: "light" },
+  shadowBleed:       { v: 0.35, min: 0,   max: 1,   step: 0.01, g: "light" },
+  pressScale:        { v: 1.04, min: 1,   max: 1.12, step: 0.005, g: "behaviour" },
+  pressGlow:         { v: 0.25, min: 0,   max: 0.6, step: 0.01, g: "behaviour" },
+  pressGlowRadius:   { v: 48,   min: 16,  max: 120, step: 1,    g: "behaviour", unit: "dp" },
+  maxStretch:        { v: 0.18, min: 0,   max: 0.4, step: 0.01, g: "behaviour" },
+  mergeDistance:     { v: 16,   min: 0,   max: 48,  step: 0.5,  g: "behaviour", unit: "dp" },
+};
+const LAYERS = [
+  ["shadow", "L0 outer shadow"], ["blur", "L2 blur"], ["lens", "L3 lensing"], ["disp", "L4 dispersion"],
+  ["tint", "L5 tint"], ["inner", "L6 inner shadow"], ["spec", "L7 specular"], ["rim", "L8 rim light"], ["grain", "L9 grain"],
+];
+const on = Object.fromEntries(LAYERS.map(([k]) => [k, true]));
+
+function buildPanel() {
+  for (const [key, t] of Object.entries(T)) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `<label>${key}${t.unit ? " (" + t.unit + ")" : ""}<output></output></label>
+      <input type="range" min="${t.min}" max="${t.max}" step="${t.step}" value="${t.v}">`;
+    const input = row.querySelector("input"), out = row.querySelector("output");
+    const show = () => { out.textContent = (+t.v).toFixed(t.step < 0.01 ? 3 : t.step < 1 ? 2 : 0); };
+    input.addEventListener("input", () => { t.v = +input.value; show(); });
+    show();
+    document.getElementById(t.g).appendChild(row);
+  }
+  const box = document.getElementById("layers");
+  for (const [k, name] of LAYERS) {
+    const l = document.createElement("label");
+    l.innerHTML = `<input type="checkbox" checked> ${name}`;
+    l.querySelector("input").addEventListener("change", e => { on[k] = e.target.checked; });
+    box.appendChild(l);
+  }
+}
+buildPanel();
+const $ = id => document.getElementById(id);
+
+// ---------- springs ----------
+class Spring {
+  constructor(x, stiffness, damping) { this.x = x; this.v = 0; this.target = x; this.k = stiffness; this.z = damping; }
+  step(dt) {
+    // sub-step so stiff springs stay stable at low frame rates
+    const n = Math.max(1, Math.ceil(dt / (1 / 480))), h = dt / n;
+    const c = 2 * this.z * Math.sqrt(this.k);
+    for (let i = 0; i < n; i++) {
+      const a = -this.k * (this.x - this.target) - c * this.v;
+      this.v += a * h; this.x += this.v * h;
+    }
+  }
+}
+const FAST = [1400, 0.6], DEFAULT = [380, 0.8], EFFECTS = [1600, 1.0];
+
+// ---------- backdrop content (2D canvas) ----------
+const bg = document.createElement("canvas");
+const bgx = bg.getContext("2d");
+const ITEMS = Array.from({ length: 40 }, (_, i) => ({
+  hue: (i * 47) % 360,
+  title: ["Morning light", "Harbour cranes", "Night market", "Monsoon roofs", "Container yard", "Tea garden", "River ferry", "City at dusk"][i % 8] + " " + (i + 1),
+  sub: ["Photo set", "Video", "Album", "Map", "Article"][i % 5] + " · " + (3 + (i * 7) % 20) + " items",
+}));
+function drawBackdrop(w, h, scroll, dpr) {
+  bgx.setTransform(1, 0, 0, 1, 0, 0);
+  const grd = bgx.createLinearGradient(0, 0, w, h);
+  grd.addColorStop(0, "#f4efe6"); grd.addColorStop(1, "#dfe7f2");
+  bgx.fillStyle = grd; bgx.fillRect(0, 0, w, h);
+  bgx.scale(dpr, dpr);
+  const W = w / dpr, H = h / dpr, cardH = 132, gap = 14;
+  const total = ITEMS.length * (cardH + gap);
+  const s = ((scroll % total) + total) % total;
+  const cols = W > 900 ? 2 : 1, colW = (W - 24 * (cols + 1)) / cols;
+  for (let pass = 0; pass < 2; pass++) {
+    ITEMS.forEach((it, i) => {
+      const col = i % cols, rowI = Math.floor(i / cols);
+      const y = 24 + rowI * (cardH + gap) - s + pass * Math.ceil(ITEMS.length / cols) * (cardH + gap);
+      if (y > H || y + cardH < 0) return;
+      const x = 24 + col * (colW + 24);
+      bgx.fillStyle = "#ffffff"; roundRect(x, y, colW, cardH, 18); bgx.fill();
+      const ig = bgx.createLinearGradient(x, y, x + 150, y + cardH);
+      ig.addColorStop(0, `hsl(${it.hue} 80% 55%)`); ig.addColorStop(1, `hsl(${(it.hue + 60) % 360} 85% 40%)`);
+      bgx.fillStyle = ig; roundRect(x + 10, y + 10, 150, cardH - 20, 12); bgx.fill();
+      bgx.fillStyle = "rgba(255,255,255,.85)";
+      for (let k = 0; k < 6; k++) { bgx.fillRect(x + 18 + k * 22, y + 20 + ((k * 13) % 50), 12, 4); }
+      bgx.fillStyle = "#1d1b20"; bgx.font = "600 18px system-ui, sans-serif";
+      bgx.fillText(it.title, x + 176, y + 44);
+      bgx.fillStyle = "#49454f"; bgx.font = "14px system-ui, sans-serif";
+      bgx.fillText(it.sub, x + 176, y + 68);
+      bgx.fillStyle = `hsl(${it.hue} 60% 45%)`;
+      for (let k = 0; k < 3; k++) { roundRect(x + 176 + k * 70, y + 86, 60, 24, 12); bgx.fill(); }
+    });
+  }
+  // stripes band: makes lensing easy to read
+  bgx.save(); bgx.globalAlpha = 0.9;
+  for (let k = 0; k < W; k += 16) { bgx.fillStyle = k % 32 ? "#1d1b20" : "#ffd166"; bgx.fillRect(k, H - 70, 8, 70); }
+  bgx.restore();
+}
+function roundRect(x, y, w, h, r) {
+  bgx.beginPath(); bgx.moveTo(x + r, y); bgx.arcTo(x + w, y, x + w, y + h, r); bgx.arcTo(x + w, y + h, x, y + h, r);
+  bgx.arcTo(x, y + h, x, y, r); bgx.arcTo(x, y, x + w, y, r); bgx.closePath();
+}
+
+// ---------- WebGL2 ----------
+const canvas = $("gl");
+const gl = canvas.getContext("webgl2", { antialias: false, premultipliedAlpha: false });
+if (!gl) { $("err").style.display = "grid"; throw new Error("no webgl2"); }
+
+const VS = `#version 300 es
+in vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const BLUR_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc; uniform vec2 uDir; uniform vec2 uSize; uniform float uSigma;
+out vec4 o;
+void main(){
+  vec2 uv = gl_FragCoord.xy / uSize;
+  if (uSigma < 0.3) { o = texture(uSrc, uv); return; }
+  vec3 acc = vec3(0.0); float wsum = 0.0;
+  float stepPx = max(1.0, uSigma / 8.0);
+  for (int i = -24; i <= 24; i++) {
+    float x = float(i) * stepPx;
+    float w = exp(-0.5 * x * x / (uSigma * uSigma));
+    acc += texture(uSrc, uv + uDir * x / uSize).rgb * w; wsum += w;
+  }
+  o = vec4(acc / wsum, 1.0);
+}`;
+
+const GLASS_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uSharp, uBlurred;
+uniform vec2 uRes;
+uniform vec4 uS[3];       // center.xy, halfSize.xy (px, top-left origin)
+uniform float uR[3];      // corner radius px
+uniform float uK;         // merge distance px
+uniform float uBlurAmt, uBevel, uCurv, uRefr, uFall, uZoom, uDisp;
+uniform vec3 uTint; uniform float uTintA, uVib, uDim;
+uniform float uInnerS, uInnerW;
+uniform vec3 uLight; uniform float uSpecS, uShin, uF0;
+uniform float uRimW, uRimS, uRimB;
+uniform float uGrain;
+uniform float uShR, uShOff, uShA, uShBleed;
+uniform vec2 uPress; uniform float uGlow, uGlowR;
+uniform float uMat, uAdapt;
+uniform vec3 uGlyphLight, uGlyphDark;
+out vec4 o;
+
+float sdRB(vec2 p, vec2 b, float r){ r = min(r, min(b.x, b.y)); vec2 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
+float smin(float a, float b, float k){ if (k <= 0.0) return min(a, b); float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+float scene(vec2 p){ float d = 1e5; for (int i = 0; i < 3; i++) d = smin(d, sdRB(p - uS[i].xy, uS[i].zw, uR[i]), uK); return d; }
+int nearest(vec2 p){ int n = 0; float best = 1e9; for (int i = 0; i < 3; i++){ float d = sdRB(p - uS[i].xy, uS[i].zw, uR[i]); if (d < best){ best = d; n = i; } } return n; }
+vec3 samp(vec2 px){ vec2 uv = clamp(px / uRes, vec2(0.001), vec2(0.999)); return mix(texture(uSharp, uv).rgb, texture(uBlurred, uv).rgb, uBlurAmt); }
+float lum(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+float hash(vec2 p){ return fract(sin(dot(floor(p), vec2(12.9898, 78.233))) * 43758.5453); }
+
+void main(){
+  vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec3 col = texture(uSharp, p / uRes).rgb;
+  float d = scene(p);
+  int ni = nearest(p); vec4 S = uS[0]; for (int i = 0; i < 3; i++) if (i == ni) S = uS[i];
+  vec2 c = S.xy;
+
+  // adaptivity: luminance of blurred backdrop at element center (spec 6.1)
+  float Lb = lum(texture(uBlurred, clamp(c / uRes, 0.001, 0.999)).rgb);
+  float darkGlyph = uAdapt > 0.5 ? smoothstep(0.40, 0.55, Lb) : 1.0;
+
+  // L0 outer shadow, tinted by backdrop (light bleed)
+  float sd = scene(p - vec2(0.0, uShOff));
+  float adaptShadow = uAdapt > 0.5 ? mix(1.0, 1.8, smoothstep(0.5, 0.9, Lb)) : 1.0;
+  float sh = uShA * adaptShadow * uMat * (1.0 - smoothstep(-uShR * 0.3, uShR, sd)) * smoothstep(-1.0, 1.0, d);
+  vec3 shCol = mix(vec3(0.0), texture(uBlurred, p / uRes).rgb * 0.45, uShBleed);
+  col = mix(col, shCol, sh);
+
+  float aa = max(fwidth(d), 0.75);
+  float cov = clamp(0.5 - d / aa, 0.0, 1.0);
+  if (cov > 0.0) {
+    vec2 e = vec2(1.0, 0.0);
+    vec2 g = vec2(scene(p + e.xy) - scene(p - e.xy), scene(p + e.yx) - scene(p - e.yx));
+    g = length(g) > 1e-5 ? normalize(g) : vec2(0.0);
+    float t = clamp(-d / uBevel, 0.0, 1.0), u = 1.0 - t;
+    float hgt = sqrt(max(1.0 - u * u, 0.0));
+    float slope = min(u / max(hgt, 1e-3), 12.0);
+    vec3 N = normalize(vec3(g * slope * uCurv, 1.0));
+
+    // L3 lensing (artist form) + center zoom
+    vec2 off = -g * uRefr * pow(u, uFall) * uBevel * uMat;
+    vec2 sp = c + (p - c) / mix(1.0, uZoom, uMat) + off;
+    // L4 dispersion
+    vec3 gc;
+    if (uDisp > 0.0) {
+      gc.r = samp(sp + off * uDisp * 4.0).r;
+      gc.g = samp(sp).g;
+      gc.b = samp(sp - off * uDisp * 4.0).b;
+    } else gc = samp(sp);
+    gc *= uDim;
+
+    // L5 tint + vibrancy
+    float tintA = uTintA;
+    if (uAdapt > 0.5) tintA = min(0.6, uTintA * mix(0.8, 1.6, abs(Lb - 0.5) * 2.0));
+    gc = mix(gc, uTint, tintA * uMat);
+    float l = lum(gc); gc = clamp(mix(vec3(l), gc, uVib), 0.0, 1.0);
+
+    // L6 inner shadow
+    vec2 L2 = normalize(uLight.xy);
+    float inner = uInnerS * smoothstep(uInnerW, 0.0, -d) * max(0.0, -dot(g, L2));
+    gc *= 1.0 - inner * uMat;
+
+    // L7 specular + L8 rim with Fresnel
+    vec3 H = normalize(uLight + vec3(0.0, 0.0, 1.0));
+    float spec = uSpecS * pow(max(dot(N, H), 0.0), uShin);
+    float edge = smoothstep(uRimW, 0.0, -d);
+    float facing = dot(g, L2);
+    float rim = edge * (uRimS * max(facing, 0.0) + uRimB * max(-facing, 0.0));
+    float fres = uF0 + (1.0 - uF0) * pow(1.0 - N.z, 5.0);
+    gc += (spec * (0.4 + fres) + rim) * uMat * vec3(1.0);
+
+    // press glow
+    float pg = uGlow * exp(-pow(length(p - uPress) / max(uGlowR, 1.0), 2.0));
+    gc += pg * vec3(1.0);
+
+    // L9 grain
+    gc += (hash(p) - 0.5) * uGrain;
+
+    // glyph: a plus icon whose color flips with adaptivity
+    vec2 q = abs(p - c); float iconS = min(S.z, S.w) * 0.32, th = max(1.5, iconS * 0.16);
+    float icon = min(sdRB(q, vec2(iconS, th), th), sdRB(q, vec2(th, iconS), th));
+    float ic = clamp(0.5 - icon, 0.0, 1.0) * uMat;
+    vec3 glyph = mix(uGlyphLight, uGlyphDark, darkGlyph);
+    gc = mix(gc, glyph, ic);
+
+    col = mix(col, clamp(gc, 0.0, 1.0), cov);
+  }
+  o = vec4(col, 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, "aPos"); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name.replace("[0]", "")] = gl.getUniformLocation(p, info.name); }
+  return { p, u };
+}
+const blurProg = program(BLUR_FS), glassProg = program(GLASS_FS);
+
+const vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+function makeTex(w, h) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  return t;
+}
+function makeFbo(w, h) { const tex = makeTex(w, h); const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0); return { tex, fb, w, h }; }
+
+let W = 0, H = 0, DPR = 1, sharpTex, fbA, fbB;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const r = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width * DPR)), h = Math.max(1, Math.round(r.height * DPR));
+  if (w === W && h === H) return;
+  const first = W === 0;
+  W = w; H = h; canvas.width = W; canvas.height = H; bg.width = W; bg.height = H;
+  sharpTex = makeTex(W, H);
+  const hw = Math.max(1, W >> 1), hh = Math.max(1, H >> 1);
+  fbA = makeFbo(hw, hh); fbB = makeFbo(hw, hh);
+  if (first) layoutShapes();
+}
+
+// ---------- shapes ----------
+const shapes = [
+  { name: "pill",   cx: 0, cy: 0, hw: 110, hh: 32, r: 32 },
+  { name: "circle", cx: 0, cy: 0, hw: 32,  hh: 32, r: 32 },
+  { name: "bar",    cx: 0, cy: 0, hw: 160, hh: 30, r: 30 },
+].map(s => Object.assign(s, {
+  press: new Spring(0, ...FAST), stretch: new Spring(0, ...FAST), sx: new Spring(0, ...FAST), sy: new Spring(0, ...FAST),
+}));
+function layoutShapes() {
+  const w = W / DPR, h = H / DPR;
+  Object.assign(shapes[0], { cx: w / 2 - 30, cy: h - 150 });
+  Object.assign(shapes[1], { cx: w / 2 + 130, cy: h - 150 });
+  Object.assign(shapes[2], { cx: w / 2, cy: 70 });
+  for (const s of shapes) { s.sx.x = s.sx.target = s.cx; s.sy.x = s.sy.target = s.cy; }
+}
+
+// ---------- interaction ----------
+let drag = null, pressPt = [-1e4, -1e4], scroll = 0;
+const mat = new Spring(1, ...DEFAULT);
+function hit(x, y) {
+  for (let i = shapes.length - 1; i >= 0; i--) {
+    const s = shapes[i]; if (Math.abs(x - s.sx.x) < s.hw + 6 && Math.abs(y - s.sy.x) < s.hh + 6) return s;
+  }
+  return null;
+}
+canvas.addEventListener("pointerdown", e => {
+  const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const s = hit(x, y); if (!s) return;
+  canvas.setPointerCapture(e.pointerId);
+  drag = { s, dx: x - s.sx.target, dy: y - s.sy.target, lx: x, ly: y, lt: performance.now(), vx: 0, vy: 0 };
+  s.press.target = 1; pressPt = [x, y]; canvas.style.cursor = "grabbing";
+});
+canvas.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, now = performance.now();
+  const dt = Math.max(1, now - drag.lt) / 1000;
+  drag.vx = 0.7 * drag.vx + 0.3 * (x - drag.lx) / dt; drag.vy = 0.7 * drag.vy + 0.3 * (y - drag.ly) / dt;
+  drag.lx = x; drag.ly = y; drag.lt = now;
+  drag.s.sx.target = x - drag.dx; drag.s.sy.target = y - drag.dy; pressPt = [x, y];
+});
+function endDrag() { if (!drag) return; drag.s.press.target = 0; drag.s.stretch.target = 0; drag = null; canvas.style.cursor = "grab"; }
+canvas.addEventListener("pointerup", endDrag); canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("wheel", e => { scroll += e.deltaY; e.preventDefault(); }, { passive: false });
+$("materialize").addEventListener("click", () => { mat.x = 0; mat.v = 0; mat.target = 1; });
+
+// ---------- frame ----------
+let last = performance.now(), fpsAcc = 0, fpsN = 0, fps = 0;
+function frame(now) {
+  resize();
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
+  if ($("autoscroll").checked && !drag) scroll += 40 * dt;
+
+  // springs
+  mat.step(dt);
+  for (const s of shapes) {
+    if (drag && drag.s === s) {
+      const sp = Math.hypot(drag.vx, drag.vy);
+      s.stretch.target = Math.min(1, sp / 2000) * T.maxStretch.v;
+      s.dir = sp > 1 ? [drag.vx / sp, drag.vy / sp] : (s.dir || [1, 0]);
+      drag.vx *= 0.9; drag.vy *= 0.9;
+    }
+    s.press.step(dt); s.stretch.step(dt); s.sx.step(dt); s.sy.step(dt);
+  }
+
+  const variant = $("variant").value, tier = $("tier").value, dark = $("theme").value === "dark";
+  const clear = variant === "clear", surface = tier === "surface";
+  const D = DPR;
+
+  // backdrop
+  drawBackdrop(W, H, scroll, DPR);
+  gl.bindTexture(gl.TEXTURE_2D, sharpTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bg);
+
+  // blur (half resolution, separable)
+  const sigma = on.blur ? T.blurRadius.v * (clear ? 0.25 : 1) * D * 0.5 : 0;
+  gl.useProgram(blurProg.p);
+  gl.uniform1f(blurProg.u.uSigma, sigma);
+  gl.uniform1i(blurProg.u.uSrc, 0); gl.activeTexture(gl.TEXTURE0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbA.fb); gl.viewport(0, 0, fbA.w, fbA.h);
+  gl.bindTexture(gl.TEXTURE_2D, sharpTex);
+  gl.uniform2f(blurProg.u.uSize, fbA.w, fbA.h); gl.uniform2f(blurProg.u.uDir, 1, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbB.fb);
+  gl.bindTexture(gl.TEXTURE_2D, fbA.tex); gl.uniform2f(blurProg.u.uDir, 0, 1);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  // glass
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  const P = glassProg.u; gl.useProgram(glassProg.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sharpTex); gl.uniform1i(P.uSharp, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, fbB.tex); gl.uniform1i(P.uBlurred, 1);
+  gl.uniform2f(P.uRes, W, H);
+
+  const sArr = [], rArr = [];
+  for (const s of shapes) {
+    const sc = 1 + (T.pressScale.v - 1) * s.press.x, st = Math.max(0, s.stretch.x), dir = s.dir || [1, 0];
+    const ax = Math.abs(dir[0]), ay = Math.abs(dir[1]);
+    const fx = 1 + st * ax - st * 0.5 * ay, fy = 1 + st * ay - st * 0.5 * ax;
+    sArr.push(s.sx.x * D, s.sy.x * D, s.hw * sc * fx * D, s.hh * sc * fy * D);
+    rArr.push(Math.min(s.hw * fx, s.hh * fy) * sc * D);
+  }
+  gl.uniform4fv(P.uS, sArr); gl.uniform1fv(P.uR, rArr);
+  gl.uniform1f(P.uK, T.mergeDistance.v * D);
+
+  const ang = T.lightAngle.v * Math.PI / 180;
+  const L = [Math.cos(ang) * 0.8, Math.sin(ang) * 0.8, 0.6]; const ln = Math.hypot(...L);
+  const tint = clear ? [0, 0, 0] : dark ? [0.13, 0.12, 0.15] : [0.98, 0.97, 1.0];
+  const lensMul = surface ? 0.3 : 1;
+  gl.uniform1f(P.uBlurAmt, on.blur ? 1 : 0);
+  gl.uniform1f(P.uBevel, T.bevelWidth.v * D);
+  gl.uniform1f(P.uCurv, T.bevelCurvature.v);
+  gl.uniform1f(P.uRefr, on.lens ? T.refraction.v * lensMul : 0);
+  gl.uniform1f(P.uFall, T.edgeFalloff.v);
+  gl.uniform1f(P.uZoom, on.lens ? T.centerZoom.v : 1);
+  gl.uniform1f(P.uDisp, on.disp && on.lens && !surface ? T.dispersion.v : 0);
+  gl.uniform3fv(P.uTint, tint);
+  gl.uniform1f(P.uTintA, on.tint ? T.tintAlpha.v * (clear ? 0.3 : 1) + (drag ? 0.08 : 0) : 0);
+  gl.uniform1f(P.uVib, on.tint ? T.vibrancy.v : 1);
+  gl.uniform1f(P.uDim, clear ? 0.85 : 1);
+  gl.uniform1f(P.uInnerS, on.inner ? T.innerShadowStrength.v : 0);
+  gl.uniform1f(P.uInnerW, Math.max(0.01, T.innerShadowWidth.v * D));
+  gl.uniform3f(P.uLight, L[0] / ln, L[1] / ln, L[2] / ln);
+  gl.uniform1f(P.uSpecS, on.spec ? T.specularStrength.v * (surface ? 0.5 : 1) : 0);
+  gl.uniform1f(P.uShin, T.specularShininess.v);
+  gl.uniform1f(P.uF0, 0.04);
+  gl.uniform1f(P.uRimW, T.rimWidth.v * D);
+  gl.uniform1f(P.uRimS, on.rim ? T.rimStrength.v : 0);
+  gl.uniform1f(P.uRimB, on.rim ? T.rimBackStrength.v : 0);
+  gl.uniform1f(P.uGrain, on.grain ? T.grainAmount.v : 0);
+  gl.uniform1f(P.uShR, T.shadowRadius.v * D * (1 + 0.5 * T.refraction.v * lensMul));
+  gl.uniform1f(P.uShOff, T.shadowOffsetY.v * D);
+  gl.uniform1f(P.uShA, on.shadow ? T.shadowAlpha.v : 0);
+  gl.uniform1f(P.uShBleed, T.shadowBleed.v);
+  const pressAmt = Math.max(...shapes.map(s => s.press.x));
+  gl.uniform2f(P.uPress, pressPt[0] * D, pressPt[1] * D);
+  gl.uniform1f(P.uGlow, surface ? 0 : T.pressGlow.v * Math.max(0, pressAmt));
+  gl.uniform1f(P.uGlowR, T.pressGlowRadius.v * D);
+  gl.uniform1f(P.uMat, Math.max(0, Math.min(1.2, mat.x)));
+  gl.uniform1f(P.uAdapt, $("adapt").checked ? 1 : 0);
+  gl.uniform3fv(P.uGlyphLight, [0.96, 0.94, 0.98]);
+  gl.uniform3fv(P.uGlyphDark, [0.11, 0.11, 0.13]);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  $("hud").textContent = `${fps.toFixed(0)} fps · ${W}×${H}px · ${variant} · ${tier}`;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
